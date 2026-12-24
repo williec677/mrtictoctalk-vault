@@ -1,0 +1,10 @@
+# Collector's Vault standalone build for https://vault.mrtictoctalk.com/ (Option A: app served under /app/).
+# No analytics, no newsletter forms, no ads. Jekyll is kept only to render app/observations.json and the vault layout.
+title: MrTicTocTalk
+lang: en-US
+url: "https://vault.mrtictoctalk.com"
+baseurl: ""
+markdown: kramdown
+exclude:
+  - README.md
+  - app/_checks

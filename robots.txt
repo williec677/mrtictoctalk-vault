@@ -1,0 +1,3 @@
+# Public launch hold is active: keep the vault host out of search indexes until launch.
+User-agent: *
+Disallow: /

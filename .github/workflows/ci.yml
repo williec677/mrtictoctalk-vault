@@ -1,0 +1,35 @@
+# Pull request checks for the Collector's Vault. Builds with the same Jekyll builder as production and checks the result.
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/jekyll-build-pages@44a6e6beabd48582f863aeeb6cb2151cc1716697 # v1
+        with:
+          source: ./
+          destination: ./_site
+      - name: Check the build
+        run: |
+          test "$(cat _site/CNAME)" = "vault.mrtictoctalk.com"
+          for f in app/index.html app/sw.js app/app.js app/manifest.webmanifest app/observations.json watch-search/data/index.json watch-search/data/search-index.json watch-search/data/photos.json index.html 404.html robots.txt; do
+            test -s "_site/$f" || { echo "missing $f"; exit 1; }
+          done
+          ! grep -rIl -e googletagmanager -e google-analytics -e kit.com _site
+          if grep -rIn -e innerHTML -e insertAdjacentHTML _site/app _site/assets/js _site/watch-search --include=*.js --include=*.mjs --include=*.html | grep -v 'never innerHTML'; then echo 'HTML sink found'; exit 1; fi
+          grep -q 'https://vault.mrtictoctalk.com/app/' _site/app/index.html
+          grep -q 'noindex' _site/app/index.html
+          for f in app/*.js app/*.mjs watch-search/*.js assets/js/*.js; do node --check "$f"; done
+          echo "CI passed."
