@@ -1,5 +1,5 @@
 // Bump VERSION when the app shell or one of its shared static dependencies changes.
-const VERSION = 34;
+const VERSION = 42;
 const PREFIX = 'mrtictoctalk-vault-app-';
 const SHELL = PREFIX + 'shell-' + VERSION;
 const PHOTOS = PREFIX + 'photos-' + VERSION;
@@ -22,10 +22,11 @@ const STATIC = [
   '/watch-search/catalogue.js', '/watch-search/search-box.js', '/watch-search/lookup.js',
   '/watch-search/collection-store.js', '/watch-search/collection-actions.js', '/watch-search/photos.js',
   '/watch-search/collection.js', '/watch-search/model.js',
-  '/watch-search/data/photos.json', '/watch-search/lookup/nicknames.json', '/watch-search/lookup/styles.json'
+  '/watch-search/data/search-index.json', '/watch-search/data/search-router.json', '/watch-search/data/photos.json', '/watch-search/lookup/nicknames.json', '/watch-search/lookup/styles.json'
 ];
 const brandFile = /^[a-z0-9]+(?:-[a-z0-9]+)*-[1-9]\d*\.json$/;
 const photoShardFile = /^[a-z0-9-]+\.json$/;
+const searchShardFile = /^[a-z0-9]+(?:-[a-z0-9]+)*\.json$/;
 const photoPath = /^\/assets\/img\/(?:watches|models)\/(?:[a-z0-9-]+\/)*[a-z0-9-]+\.webp$/;
 // First-party official watch photos served by GitHub Pages from the media repository.
 const mediaPhotoPath = /^\/mrtictoctalk-watch-media\/[a-z0-9-]+\/[a-z0-9-]+\.webp$/;
@@ -43,7 +44,8 @@ async function precache() {
   const files = brands.flatMap(brand => brand.files);
   if (!files.length || files.some(file => !brandFile.test(file))) throw Error('Invalid catalogue files');
   const cache = await caches.open(SHELL);
-  await cache.addAll([...STATIC, ...new Set(files.map(file => '/watch-search/data/' + file))].map(publicRequest));
+  // Precache the app shell and the compact search index. Legacy brand shards stay on demand.
+  await cache.addAll(STATIC.map(publicRequest));
   await cache.put(CATALOGUE, index);
 }
 
@@ -101,6 +103,25 @@ async function cachedPhoto(path, remote = false, event = null) {
   return new Response(null, { status: 204 });
 }
 
+// Split search brand shards are cached the first time a public Find a Watch query routes to them,
+// so repeat queries are instant and work offline. They are never precached.
+async function cachedSearchShard(path) {
+  const cache = await caches.open(SHELL);
+  const cached = await cache.match(path);
+  if (cached) return cached;
+  const response = await fetch(publicRequest(path));
+  if (response.ok) {
+    const copy = response.clone();
+    try {
+      const data = await copy.clone().json();
+      if (data && data.format === 'mrtictoctalk.catalogue-search-shard' && data.version === 1) {
+        await cache.put(path, copy);
+      }
+    } catch { /* Non-JSON or quota failure must not block the response. */ }
+  }
+  return response;
+}
+
 async function cachedPhotoShard(path) {
   const cache = await caches.open(SHELL);
   const cached = await cache.match(path);
@@ -138,7 +159,19 @@ self.addEventListener('fetch', event => {
   if (request.mode === 'navigate' && !home || url.search && !home) return;
   if (home || STATIC.includes(path) || path === CATALOGUE ||
       path.startsWith('/watch-search/data/') && brandFile.test(path.slice('/watch-search/data/'.length))) {
-    event.respondWith(caches.open(SHELL).then(async cache => (await cache.match(home ? '/app/' : path)) ?? fetch(request)));
+    event.respondWith(caches.open(SHELL).then(async cache => {
+      const cached = await cache.match(home ? '/app/' : path);
+      if (cached) return cached;
+      const response = await fetch(request);
+      // Cache a brand shard only after the app asks for that one file.
+      if (response.ok && !home && path.startsWith('/watch-search/data/') &&
+          brandFile.test(path.slice('/watch-search/data/'.length))) {
+        cache.put(path, response.clone()).catch(() => {});
+      }
+      return response;
+    }));
+  } else if (path.startsWith('/watch-search/data/search-shards/') && searchShardFile.test(path.slice('/watch-search/data/search-shards/'.length))) {
+    event.respondWith(cachedSearchShard(path));
   } else if (path.startsWith('/watch-search/data/photos/') && photoShardFile.test(path.slice('/watch-search/data/photos/'.length))) {
     event.respondWith(cachedPhotoShard(path));
   } else if (photoPath.test(path) || mediaPhotoPath.test(path)) {
