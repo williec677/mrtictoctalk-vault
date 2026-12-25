@@ -1,4 +1,4 @@
-import { isLocked, startVaultSecurity } from './collection-store.js';
+import { isLocked, startVaultSecurity, subscribe as subscribeVaultLock } from './collection-store.js';
 import { collectionNotice, dollarsToCents, longDate, moneyInput, needsBackup, newId,
   openCollection, ownsKey, today, vaultEdit } from '../watch-search/collection-store.js';
 import { collectionValue, formatValue } from './values.mjs';
@@ -23,7 +23,7 @@ function button(label, action, className) {
 }
 const caption = value => String(value ?? '').replace(/\s+[-–—]+\s+/g, ' · ');
 const referenceKey = value => String(value ?? '').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
-let completion, meter, setupFilters, itemOf, clearPhotoAfterIdentityEdit, exactRecord, loadPhotos, photoFor, watchPhoto,
+let completion, meter, setupFilters, itemOf, clearPhotoAfterIdentityEdit, exactRecord, loadPhotos, photoFor, watchPhoto, loadAllPhotoShards,
   priceIndex, renderPricePanel, valueCategory;
 let toolsRequest;
 function loadCatalogueTools() {
@@ -33,7 +33,7 @@ function loadCatalogueTools() {
   ]).then(([discovery, actions, photos, pricesModule]) => {
     ({ completion, meter, setupFilters } = discovery);
     ({ itemOf } = actions);
-    ({ clearPhotoAfterIdentityEdit, exactRecord, loadPhotos, photoFor, watchPhoto } = photos);
+    ({ clearPhotoAfterIdentityEdit, exactRecord, loadPhotos, photoFor, watchPhoto, loadAllPhotoShards } = photos);
     ({ priceIndex, renderPricePanel, valueCategory } = pricesModule);
   }).catch(error => { toolsRequest = undefined; throw error; });
   return toolsRequest;
@@ -73,6 +73,19 @@ const deleteForm = byId('value-delete');
 const watchName = watch => caption([watch.brand, watch.model].filter(Boolean).join(' ')) || 'Unidentified watch';
 const tabs = ['home', 'collection', 'add', 'wishlist', 'more'];
 const pageSize = 12;
+const pendingResultPhotos = [];
+let resultPhotoTimer = 0;
+function scheduleResultPhotos() {
+  if (resultPhotoTimer) return;
+  resultPhotoTimer = setTimeout(() => {
+    resultPhotoTimer = 0;
+    const batch = pendingResultPhotos.splice(0);
+    for (const { slot, record } of batch) {
+      if (!slot.isConnected) continue;
+      slot.replaceWith(photoOf(record, { owner: false, privateView: false }));
+    }
+  }, 0);
+}
 let filters, progress;
 let shoppingRequest;
 let state, photos, catalogue, photoData, photoRefresh, catalogueRequest, observationsData;
@@ -389,7 +402,33 @@ function ownedEntries({ values } = collectionValue(state.watches, prices)) {
   return watches.map((watch, index) => ({ watch, ...values[index] })).reverse();
 }
 
-function ownedCard({ watch, cents, label }, { selectable = false } = {}) {
+
+const collectionPhotoQueue = [];
+let collectionPhotoPump = 0;
+let allPhotoShardsReady = false;
+let photoShardLoadStarted = false;
+function queueCollectionPhoto(slot, watch) {
+  collectionPhotoQueue.push({ slot, watch });
+  if (!collectionPhotoPump) collectionPhotoPump = setTimeout(pumpCollectionPhotos, 0);
+}
+function pumpCollectionPhotos() {
+  collectionPhotoPump = 0;
+  const started = performance.now();
+  let pumped = 0
+  while (collectionPhotoQueue.length && pumped < 1 && performance.now() - started < 8) {
+    pumped++;
+    const next = collectionPhotoQueue.shift();
+    if (!allPhotoShardsReady) {
+      collectionPhotoQueue.unshift(next);
+      collectionPhotoPump = setTimeout(pumpCollectionPhotos, 40);
+      return;
+    }
+    next.slot.replaceChildren(photoOf(next.watch, { privateView: false }));
+  }
+  if (collectionPhotoQueue.length) collectionPhotoPump = setTimeout(pumpCollectionPhotos, 0);
+}
+
+function ownedCard({ watch, cents, label }, { selectable = false, deferPhoto = false } = {}) {
   const li = make('li', undefined, 'card');
   const control = button('', () => {
     if (selectable && selecting) toggleSelected(watch.id);
@@ -401,7 +440,11 @@ function ownedCard({ watch, cents, label }, { selectable = false } = {}) {
   if (watch.reference) copy.append(make('span', caption(watch.reference), 'reference'));
   copy.append(make('span', cents == null ? label : formatValue(cents), 'watch-value'));
   if (cents != null) copy.append(make('span', sourceLabel(label), 'reference'));
-  control.append(photoOf(watch), copy);
+  if (deferPhoto) {
+    const slot = make('span', undefined, 'watch-photo');
+    control.append(slot, copy);
+    queueCollectionPhoto(slot, watch);
+  } else control.append(photoOf(watch), copy);
   if (selectable) {
     if (selecting) control.setAttribute('aria-pressed', String(selection.has(watch.id)));
     let hold, start;
@@ -599,7 +642,7 @@ function renderHome(entries, totals) {
   byId('paid-summary').dataset.trend = gain === 0n ? '' : gain > 0n ? 'up' : 'down';
   const leaders = entries.filter(entry => entry.cents != null).sort(compareValue).slice(0, 4);
   byId('leaders').hidden = !leaders.length;
-  byId('most-valuable').replaceChildren(...leaders.map(entry => ownedCard(entry)));
+  byId('most-valuable').replaceChildren(...leaders.map(entry => ownedCard(entry, { deferPhoto: true })));
   const { binders, assign } = binderData();
   byId('home-binders').replaceChildren(...[{ name: 'All watches' }, ...binders].map(({ id, name }) => {
     const items = id ? entries.filter(({ watch }) => assign[watch.id] === id) : entries;
@@ -623,19 +666,31 @@ function readWear() {
   try { return JSON.parse(localStorage.getItem('mrtictoctalk:vault-extras:v1') ?? '{}')?.wear ?? {}; }
   catch { return {}; }
 }
+
+function fastExactRecord(watch, catalogue) {
+  if (!catalogue?.records || !watch?.catalogue_id || !exactRecord) return exactRecord?.(watch, catalogue) ?? null;
+  const records = catalogue.records;
+  if (!records.__byId) {
+    Object.defineProperty(records, '__byId', { value: new Map(records.map(record => [record.id, record])), configurable: true });
+  }
+  const record = records.__byId.get(watch.catalogue_id);
+  return exactRecord(watch, { records: record ? [record] : [] });
+}
 function refreshMilestones() {
   const root = byId('milestones');
+  if (privateDataHidden()) { root.hidden = true; root.replaceChildren(); return; }
   if (!state || state.error) { root.hidden = true; return; }
   const wishlistItems = savedWishlist();
   if (!state.watches.length && !wishlistItems.length) { root.hidden = true; return; }
   milestonesRequest ??= import('./milestones.js').then(module => (milestonesModule = module))
     .catch(error => { milestonesRequest = undefined; throw error; });
   milestonesRequest.then(module => {
+    if (privateDataHidden()) { root.hidden = true; root.replaceChildren(); return; }
     if (state.error) { root.hidden = true; return; }
     const watches = state.watches;
     const wishes = savedWishlist();
     if (!watches.length && !wishes.length) { root.hidden = true; return; }
-    const matchedBrands = catalogue ? watches.map(watch => exactRecord(watch, catalogue)?.maker).filter(Boolean)
+    const matchedBrands = catalogue ? watches.map(watch => fastExactRecord(watch, catalogue)?.maker).filter(Boolean)
       : watches.filter(watch => watch.catalogue_id && watch.matched_by !== 'none').map(watch => watch.brand);
     module.renderMilestones(root, module.collectorBadges({
       watches, matchedBrands, wishlist: wishes,
@@ -649,6 +704,10 @@ function refreshMilestones() {
 // Collection Snapshot loads only when the collector owns a watch, never on an empty first visit.
 let insightsModule, insightsRequest;
 function refreshInsights() {
+  if (privateDataHidden()) {
+    for (const id of ['insights', 'collection-insights']) document.getElementById(id)?.replaceChildren();
+    return;
+  }
   const owned = state && !state.error ? state.watches : [];
   if (!owned.length) {
     insightsModule?.renderInsights([document.getElementById('insights'), document.getElementById('collection-insights')], []);
@@ -657,6 +716,7 @@ function refreshInsights() {
   insightsRequest ??= import('./insights.js').then(module => (insightsModule = module))
     .catch(error => { insightsRequest = undefined; throw error; });
   insightsRequest.then(module => {
+    if (privateDataHidden()) return;
     const watches = state.error ? [] : state.watches;
     module.renderInsights([
       watches.length ? module.insightsRoot('insights', byId('milestones')) : document.getElementById('insights'),
@@ -664,6 +724,87 @@ function refreshInsights() {
         : document.getElementById('collection-insights')
     ], watches, { catalogue, prices });
   }).catch(() => {});
+}
+
+
+// Reuse collection card nodes across filter, search and sort changes.
+// Detached cards stay cached, so a filter does not rebuild hundreds of photo cards.
+const collectionCards = new Map();
+
+function clearCollectionCardCache() {
+  for (const cached of collectionCards.values()) cached.li.remove();
+  collectionCards.clear();
+  collectionPhotoQueue.length = 0;
+  byId('watches')?.replaceChildren();
+}
+
+// While the Vault is locked (or after Permanent Erase) no saved watch name, count or value may stay in the DOM.
+let privateDomCleared = false;
+const privateDataHidden = () => privateDomCleared || isLocked();
+
+function clearPrivateVaultDom() {
+  privateDomCleared = true;
+  clearCollectionCardCache();
+  for (const id of ['most-valuable', 'wanted-watches', 'insights', 'collection-insights', 'milestones',
+    'home-binders', 'brand-values', 'collection-progress', 'brand-sets', 'recent-watches', 'view-content',
+    'chart-area', 'chart-line']) {
+    byId(id)?.replaceChildren();
+  }
+  for (const id of ['count', 'coverage', 'value-change', 'paid-summary', 'share-text', 'chart-readout',
+    'missing', 'pushed-title', 'value-watch']) {
+    const node = byId(id);
+    if (node) node.textContent = '';
+  }
+  byId('chart-area')?.removeAttribute('points');
+  byId('chart-line')?.removeAttribute('points');
+  const total = byId('total');
+  if (total) { total.textContent = 'No value yet'; total.classList.add('no-value'); }
+  for (const id of ['milestones', 'leaders', 'coverage', 'paid-summary', 'missing', 'collection-progress',
+    'brand-sets', 'share-card', 'breakdown']) {
+    const node = byId(id);
+    if (node) node.hidden = true;
+  }
+  for (const id of ['brand-filter', 'binder-chips']) byId(id)?.replaceChildren();
+  state = { watches: [] };
+}
+
+function collectionCardSignature(entry) {
+  const { watch, cents, label } = entry;
+  return [
+    watch.brand ?? '', watch.model ?? '', watch.reference ?? '',
+    cents ?? '', label ?? '',
+    selecting ? '1' : '0', selection.has(watch.id) ? '1' : '0',
+    photos?.thumb(watch.id) || '', photoData ? '1' : '0', wrist ? '1' : '0'
+  ].join('\u0001');
+}
+
+function refreshCollectionWrist(li, watch) {
+  if (!wrist) return;
+  li.querySelector('.wear-badge')?.remove();
+  li.querySelector('.worn-toggle')?.remove();
+  wrist.decorateCard(li, watch);
+}
+
+function syncCollectionCards(list, visible) {
+  const owned = new Set(state.watches.map(watch => watch.id));
+  for (const [id, cached] of collectionCards) {
+    if (!owned.has(id)) {
+      cached.li.remove();
+      collectionCards.delete(id);
+    }
+  }
+  const nodes = visible.map(entry => {
+    const signature = collectionCardSignature(entry);
+    let cached = collectionCards.get(entry.watch.id);
+    if (!cached || cached.signature !== signature) {
+      cached = { signature, li: ownedCard(entry, { selectable: true, deferPhoto: true }) };
+      collectionCards.set(entry.watch.id, cached);
+    } else {
+      refreshCollectionWrist(cached.li, entry.watch);
+    }
+    return cached.li;
+  });
+  list.replaceChildren(...nodes);
 }
 
 function renderCollection(entries = ownedEntries()) {
@@ -693,7 +834,7 @@ function renderCollection(entries = ownedEntries()) {
   const list = byId('watches');
   const focusId = list.contains(document.activeElement) ? document.activeElement.dataset.watch : null;
   list.classList.toggle('compact', layout === 'list');
-  list.replaceChildren(...visible.map(entry => ownedCard(entry, { selectable: true })));
+  syncCollectionCards(list, visible);
   if (focusId) list.querySelector('[data-watch="' + focusId + '"]')?.focus({ preventScroll: true });
   message(byId('collection-empty'), !state.error && !visible.length
     ? state.watches.length ? 'No watches match these filters.' : 'Your collection starts here.' : '');
@@ -711,6 +852,7 @@ function renderCollection(entries = ownedEntries()) {
 }
 
 function render() {
+  if (privateDataHidden()) return;
   const { watches } = state;
   if (watches.length && !wrist) loadWrist();
   wrist?.refreshWear();
@@ -769,8 +911,7 @@ function reloadCollection() {
   if (note) status(note);
   refreshOwnershipNotice(state.conflicts);
   if (state.watches.length || byId('wanted-watches').childElementCount || hasWishlist() || tab === 'add') {
-    if (window.requestIdleCallback) window.requestIdleCallback(warmCollection, { timeout: 500 });
-    else window.setTimeout(warmCollection, 0);
+    afterLoadAndIdle(warmCollection);
   }
 }
 
@@ -974,7 +1115,14 @@ function renderResultRows(page, rerender = false) {
     }
     const price = prices.forRecord(record)?.value;
     if (price) copy.append(make('span', formatValue(price.cents) + ' · ' + sourceLabel(price.label), 'watch-value'));
-    pick.append(photoOf(record, { owner: false, privateView: false }), copy);
+    const photoSlot = make('figure', undefined, 'watch-photo');
+    const photoImg = make('img');
+    photoImg.width = photoImg.height = 160;
+    photoImg.loading = 'lazy';
+    photoImg.alt = '';
+    photoSlot.append(photoImg);
+    pick.append(photoSlot, copy);
+    pendingResultPhotos.push({ slot: photoSlot, record });
     const quick = button('Add', () => quickAddHydrated(record, item, destination, quick), 'quick-add');
     quick.dataset.variant = record.id;
     quick.dataset.name = name + ' ' + record.product_code;
@@ -984,6 +1132,7 @@ function renderResultRows(page, rerender = false) {
     return row;
   });
   if (!rerender) byId('results').append(...rows);
+  scheduleResultPhotos();
   updateBadges();
   refreshAddButtons();
   return rerender ? rows : rows[0]?.querySelector('button');
@@ -1049,38 +1198,75 @@ function clearCatalogueBusy() {
   catalogueRetry.hidden = true;
 }
 
+function startSearchPrefetch() {
+  const fetchJsonQuick = (url, timeout = 15000) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeout);
+    return fetch(url, { credentials: 'same-origin', signal: controller.signal }).then(async response => {
+      if (response.status === 404) return { missing: true };
+      if (!response.ok) throw Error('Catalogue request failed (' + response.status + ')');
+      return { data: await response.json() };
+    }).finally(() => clearTimeout(timer));
+  };
+  const prefetch = {
+    searchIndex: fetchJsonQuick('/watch-search/data/search-index.json'),
+    nicknames: fetch('/watch-search/lookup/nicknames.json', { credentials: 'omit' })
+      .then(r => r.ok ? r.json() : []).then(d => Array.isArray(d) ? d : []).catch(() => [])
+  };
+  // Mark a failed prefetch as handled so it never logs an unhandled rejection; loaders still see the failure.
+  prefetch.searchIndex.catch(() => {});
+  return prefetch;
+}
+
+let earlySearchPrefetch;
+function getSearchPrefetch() {
+  earlySearchPrefetch ??= startSearchPrefetch();
+  return earlySearchPrefetch;
+}
+
 async function loadSearchData() {
-  // Fast path: one compact search index, with brand shards fetched only when a watch is opened or added.
-  // If the new module itself cannot load (for example offline before it is cached), use the previous full loader.
+  // Reuse any boot-time prefetch (or start immediately in parallel with the module import)
+  // so slow-4G first search does not wait for a JS import waterfall before fetching the index.
+  const preloaded = getSearchPrefetch();
   let module;
   try { module = await import('./catalogue-search.mjs'); }
   catch { return import('../watch-search/search-box.js').then(search => search.searchCatalogue()); }
-  return module.loadSearchCatalogue();
+  return module.loadSearchCatalogue({ preloaded });
 }
 
-function preloadCatalogue() {
-  if (!catalogueRequest) showCatalogueLoading();
-  catalogueRequest ??= loadCatalogueTools().then(() => Promise.all([
+function preloadCatalogue({ silent = false } = {}) {
+  if (!catalogue && !silent) showCatalogueLoading();
+  catalogueRequest ??= Promise.all([
     loadSearchData(),
-    loadPhotos().catch(() => undefined),
+    loadCatalogueTools().then(() => loadPhotos().catch(() => undefined)),
     fetch('./observations.json', { credentials: 'omit' }).then(response => {
       if (!response.ok) throw Error('Prices unavailable');
       return response.json();
     }).catch(() => [])
-  ])).then(async ([data, images, observations]) => {
+  ]).then(async ([data, images, observations]) => {
     catalogue = data;
     photoData = images;
+    if (images && loadAllPhotoShards) {
+      const startPhotoShards = () => {
+        if (photoShardLoadStarted) return;
+        photoShardLoadStarted = true;
+        loadAllPhotoShards(images).then(() => { allPhotoShardsReady = true; }).catch(() => { allPhotoShardsReady = true; });
+      };
+      window.setTimeout(startPhotoShards, 120000);
+      window.addEventListener('click', event => {
+        if (event.target.closest?.('[data-open="collection"], #watches')) startPhotoShards();
+      }, true);
+    } else allPhotoShardsReady = true;
     observationsData = observations;
-    // Saved collection watches are matched against full verified records, so load only the brands the owner has.
-    if (data.compact) {
-      const saved = [...(state?.watches ?? []), ...savedWishlistSafe()];
-      const ids = new Set(saved.map(watch => watch.catalogue_id).filter(Boolean));
-      const makers = new Set(saved.filter(watch => !watch.catalogue_id).map(watch => watch.brand ?? watch.maker).filter(Boolean));
-      const targets = data.records.filter(record => ids.has(record.id) || makers.has(record.maker));
-      if (targets.length) await data.hydrateRecords(targets).catch(() => {});
-    }
+    // Collection cards use the saved watch record and the compact search index.
+    // Full brand shards load only when a watch detail or full specs are opened.
     prices = priceIndex(data.records, observations);
     progress = completion(data, state.watches);
+    const warmVocabulary = () => {
+      try { data.lookup?.prepareVocabulary?.(); } catch { /* Search still builds this on demand. */ }
+    };
+    if (window.requestIdleCallback) window.requestIdleCallback(warmVocabulary, { timeout: 1200 });
+    else window.setTimeout(warmVocabulary, 0);
     filters = setupFilters(byId('facets'), byId('reset-facets'), data.records, () => {
       showBrandProgress();
       search({ immediate: true });
@@ -1088,7 +1274,7 @@ function preloadCatalogue() {
     clearCatalogueBusy();
     if (byId('search-status').contains(catalogueLoading)) message(byId('search-status'));
   })
-    .catch(error => { catalogueRequest = undefined; showCatalogueError(); throw error; });
+    .catch(error => { catalogueRequest = undefined; earlySearchPrefetch = undefined; if (!silent) showCatalogueError(); throw error; });
   return catalogueRequest;
 }
 
@@ -1099,7 +1285,12 @@ function savedWishlistSafe() {
 // Full verified record for a compact search result (single brand shard, cached in memory).
 async function fullRecord(record) {
   if (!record?.compact || !catalogue?.hydrate) return record;
-  return catalogue.hydrate(record);
+  try {
+    return await catalogue.hydrate(record);
+  } catch {
+    // Offline, or the brand shard is not cached: keep the compact search-index record.
+    return record;
+  }
 }
 
 function refreshBrowse() {
@@ -1116,7 +1307,7 @@ function refreshBrowse() {
   }
   const recent = ownedEntries().slice(0, 3);
   byId('recent-adds').hidden = !recent.length || destination === 'wishlist';
-  byId('recent-watches').replaceChildren(...recent.map(entry => ownedCard(entry)));
+  byId('recent-watches').replaceChildren(...recent.map(entry => ownedCard(entry, { deferPhoto: true })));
 }
 
 const destinations = document.querySelectorAll('[data-save]');
@@ -1316,7 +1507,7 @@ function search({ immediate = false } = {}) {
     return;
   }
   if (!catalogue) showCatalogueLoading();
-  searchTimer = setTimeout(async () => {
+  const runSearch = async () => {
     try {
       if (!catalogue) await preloadCatalogue();
       if (request !== searchRequest) return;
@@ -1343,7 +1534,11 @@ function search({ immediate = false } = {}) {
     } catch {
       if (request === searchRequest) showCatalogueError();
     }
-  }, immediate ? 0 : 100);
+  };
+  // Once the compact index is in memory, search on the input event itself.
+  // Keep the short debounce only while the catalogue still has to be fetched.
+  if (immediate || catalogue) runSearch();
+  else searchTimer = setTimeout(runSearch, 100);
 }
 
 query.addEventListener('focus', () => { if (!catalogue) preloadCatalogue().catch(() => {}); });
@@ -1711,6 +1906,7 @@ byId('view-options').addEventListener('click', () => {
 });
 
 function renderView() {
+  if (privateDataHidden()) return;
   const root = byId('view-content');
   if (view.type === 'watch') {
     const entry = ownedEntries().find(({ watch }) => watch.id === view.id);
@@ -1811,4 +2007,24 @@ showTab('home', { focus: false });
 updateOnline();
 reloadCollection();
 
-window.addEventListener('vault-unlocked', () => { reloadCollection(); latestPhotos().catch(() => {}); });
+window.addEventListener('vault-unlocked', () => { privateDomCleared = false; reloadCollection(); latestPhotos().catch(() => {}); });
+subscribeVaultLock(lockState => { if (lockState?.locked) clearPrivateVaultDom(); });
+window.addEventListener('vault-erased', () => clearPrivateVaultDom());
+
+// Boot never fetches or parses the compact search index before window load, first paint and idle time,
+// so cached reloads stay fast on throttled phones. Opening Add, focusing search or any catalogue picker
+// calls preloadCatalogue() directly, which starts the fetch immediately.
+function afterLoadAndIdle(task) {
+  const idle = () => {
+    if (window.requestIdleCallback) window.requestIdleCallback(() => task(), { timeout: 1500 });
+    else window.setTimeout(task, 1200);
+  };
+  const painted = () => requestAnimationFrame(() => requestAnimationFrame(idle));
+  if (document.readyState === 'complete') painted();
+  else window.addEventListener('load', painted, { once: true });
+}
+
+function warmSearchIndex() {
+  if (!catalogue && !catalogueRequest) preloadCatalogue({ silent: true }).catch(() => {});
+}
+afterLoadAndIdle(warmSearchIndex);
